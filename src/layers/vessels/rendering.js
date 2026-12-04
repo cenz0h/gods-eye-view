@@ -9,7 +9,11 @@ import {
 } from '../../data/vesselLabels.js';
 import { fromDegrees, fromDegreesInto } from '../../geo/ellipsoid.js';
 import { headingFrame } from '../../data/modelRecord.js';
-import { horizonFrom, liftedForHorizon } from '../../geo/horizon.js';
+import {
+  horizonFrom,
+  liftedForHorizon,
+  liftedForHorizonInto,
+} from '../../geo/horizon.js';
 import {
   copyInto,
   distance,
@@ -82,6 +86,39 @@ import { cssColor } from '../../render/color.js';
 
 import { KNOT_MPS } from '../../data/units.js';
 import { PACE_MAX_HZ, PACE_MIN_HZ, PACE_STEP_PX } from '../../renderPace.js';
+import {
+  computeVesselThinningRank,
+  contactThinningHash,
+} from '../../data/contactThinning.js';
+import { hasLayerSpotlight, isSpotlightMatch } from '../../data/spotlight.js';
+
+/** Reusable solve summary for zero-alloc screen-space vessel thinning. */
+const _vesselThinOut = { kept: 0, thinned: 0 };
+/** Below this camera height (m), draw every vessel unthinned. */
+const VESSEL_THIN_ALL_BELOW_M = 10_000;
+/** Minimum centre gap as a share of mean drawn icon size (matches Flights). */
+const VESSEL_THIN_OVERLAP = 0.8;
+/** Above this height (m), small/harbor/moored vessels yield while primary shipping is shown. */
+const VESSEL_SMALL_TYPES_FROM_M = 1_200_000;
+/** Hysteresis return height (m) for restoring small/harbor/moored vessels. */
+const VESSEL_SMALL_TYPES_BACK_M = 1_000_000;
+/** Gentle GPU icon height shrink above 1,000 km so orbital views stay crisp. */
+const VESSEL_THIN_SHRINK_FROM_M = 1_000_000;
+const VESSEL_THIN_SHRINK_POWER = 0.35;
+const VESSEL_THIN_SHRINK_FLOOR = 0.75;
+const VESSEL_RECEDE = Object.freeze({
+  shrinkFromM: VESSEL_THIN_SHRINK_FROM_M,
+  shrinkPower: VESSEL_THIN_SHRINK_POWER,
+  shrinkFloor: VESSEL_THIN_SHRINK_FLOOR,
+});
+
+function vesselHeightShrink(heightM) {
+  if (!(heightM > VESSEL_THIN_SHRINK_FROM_M)) return 1;
+  return Math.max(
+    VESSEL_THIN_SHRINK_FLOOR,
+    (VESSEL_THIN_SHRINK_FROM_M / heightM) ** VESSEL_THIN_SHRINK_POWER,
+  );
+}
 
 /** A moving vessel's next frame is asked for once it would move this far on
  * screen (pixels), so it glides when it moves visibly and the scene idles
@@ -133,8 +170,18 @@ const VESSEL_PICK_PROXY_DESKTOP = Object.freeze({
 const VESSEL_PICK_PROXY_TOUCH = Object.freeze({
   size: Object.freeze([44, 44]),
 });
+/** The page's `(pointer: coarse)` query, asked once per window: its `matches`
+ *  follows a change of pointer, and a seek re-places every vessel, so asking
+ *  again for each one cost thousands of queries in that frame. */
+let coarsePointer = null;
 function vesselPickProxy() {
-  return globalThis.window?.matchMedia?.('(pointer: coarse)')?.matches
+  const win = globalThis.window;
+  if (coarsePointer === null || coarsePointer.win !== win)
+    coarsePointer = {
+      win,
+      query: win?.matchMedia?.('(pointer: coarse)') ?? null,
+    };
+  return coarsePointer.query?.matches
     ? VESSEL_PICK_PROXY_TOUCH
     : VESSEL_PICK_PROXY_DESKTOP;
 }
@@ -500,6 +547,29 @@ export function createRendering({
   // Reused projection buffers for the card pass, grown to the candidates.
   let worldXyz = new Float64Array(0);
   let screenXy = new Float32Array(0);
+  // Reused scratch vectors & flat typed buffers for zero-alloc vessel thinning.
+  const _vesselThinPos = vec();
+  const _vesselThinCull = vec();
+  let thinSlots = new Int32Array(0);
+  let thinWorldXyz = new Float64Array(0);
+  let thinScreenXy = new Float32Array(0);
+  let thinDistM = new Float64Array(0);
+  let thinMovedMask = new Uint8Array(0);
+  let thinMovedLat = new Float64Array(0);
+  let thinMovedLon = new Float64Array(0);
+
+  function ensureThinBuffers(needed) {
+    if (needed <= thinSlots.length) return;
+    let next = thinSlots.length > 0 ? thinSlots.length : 256;
+    while (next < needed) next <<= 1;
+    thinSlots = new Int32Array(next);
+    thinWorldXyz = new Float64Array(next * 3);
+    thinScreenXy = new Float32Array(next * 2);
+    thinDistM = new Float64Array(next);
+    thinMovedMask = new Uint8Array(next);
+    thinMovedLat = new Float64Array(next);
+    thinMovedLon = new Float64Array(next);
+  }
 
   function resetRecordVisuals() {
     visualRecords = new WeakMap();
@@ -566,9 +636,9 @@ export function createRendering({
       // their outlines rather than the first one's fill.
       blend: 'translucent',
       horizonCull: true,
-      // Toward the horizon a vessel shrinks and fades, as an aircraft does
-      // (the renderer's defaults, which are the aircraft sets').
-      recede: {},
+      // Toward the horizon a vessel shrinks and fades, as an aircraft does,
+      // with gentle GPU height shrink above 1,000 km matching the overlap pass.
+      recede: VESSEL_RECEDE,
       drawOrder: spriteDrawOrder?.('ais') ?? 0,
       ...(iconMotion ? { motionClock: motionClock(segmentsWere) } : null),
     });
@@ -848,12 +918,13 @@ export function createRendering({
     return {
       id: visual.iconId,
       // Hidden while the bridge camera rides it, its model owns the visual
-      // (past any active 180 ms dissolve), it is a wide-view buoy, it is not
-      // there yet or its category is hidden.
+      // (past any active 180 ms dissolve), it is a wide-view buoy, altitude
+      // thinning hid it, it is not there yet, or its category is hidden.
       show:
         !isCockpitSubject(record) &&
         (!visual.modelOwnsVisual || Boolean(dissolve)) &&
         !visual.aidHidden &&
+        !visual.thinned &&
         visual.seen &&
         categoryShown(record),
       pos: plan?.pos ?? visual.position,
@@ -949,6 +1020,7 @@ export function createRendering({
     icons.remove(visual.iconId);
     iconRecords.delete(visual.iconId);
     planFrom.delete(visual.iconId);
+    vesselState._thinningHashes.delete(record.id || visual.iconId);
   }
 
   function shipScale(record) {
@@ -1329,16 +1401,20 @@ export function createRendering({
     // one a live update has drawn since (no world time drawn) stays there.
     const lastAtMs = on ? -Infinity : replannedAtMs;
     replannedAtMs = -Infinity;
-    for (const record of state.records.all) {
-      const drawnAtMs = visualRecords.get(record)?.drawnAtMs;
-      if (
-        lastAtMs > -Infinity &&
-        Number.isFinite(drawnAtMs) &&
-        catchUpVisual(record, lastAtMs)
-      )
-        continue;
-      syncRecordIcon(record);
-    }
+    const redraw = () => {
+      for (const record of state.records.all) {
+        const drawnAtMs = visualRecords.get(record)?.drawnAtMs;
+        if (
+          lastAtMs > -Infinity &&
+          Number.isFinite(drawnAtMs) &&
+          catchUpVisual(record, lastAtMs)
+        )
+          continue;
+        syncRecordIcon(record);
+      }
+    };
+    if (state.icons) state.icons.batch(redraw);
+    else redraw();
   }
 
   // The vessels drawn with a card (and the selected one): their cards are
@@ -1356,10 +1432,10 @@ export function createRendering({
    */
   function followClockSegments() {
     const atMs = vesselState.worldNow();
-    if (atMs < replannedAtMs)
-      for (const [id, from] of planFrom) if (from > atMs) replanIcon(id, atMs);
-    replannedAtMs = atMs;
-    for (const id of state.icons?.due(atMs) ?? []) replanIcon(id, atMs);
+    // The icons replanned go to the renderer in one write: a seek back
+    // replans nearly every vessel.
+    if (state.icons) state.icons.batch(replanTo, atMs);
+    else replanTo(atMs);
     for (const record of carded) catchUpVisual(record, atMs);
     for (const item of modelItems.values()) catchUpVisual(item.record, atMs);
     const ridden = state.cockpitSubjectId
@@ -1376,6 +1452,15 @@ export function createRendering({
    */
   function readVesselNow(record) {
     if (segmentsOn()) catchUpVisual(record, vesselState.worldNow());
+  }
+
+  /** Draw again the icons the clock moved past `atMs` left wrong: planned
+   *  after it (the time moved back) or run out by it. */
+  function replanTo(atMs) {
+    if (atMs < replannedAtMs)
+      for (const [id, from] of planFrom) if (from > atMs) replanIcon(id, atMs);
+    replannedAtMs = atMs;
+    for (const id of state.icons?.due(atMs) ?? []) replanIcon(id, atMs);
   }
 
   /** Draw an icon's vessel again where it is at `atMs`. */
@@ -1849,7 +1934,202 @@ export function createRendering({
       let cameIntoView = false;
       // The chips' counts, taken in the pass that visits every record.
       const categoryCounts = new Map();
-      for (const record of state.records.all) {
+      const all = state.records.all;
+      const total = all.length;
+
+      // Smooth screen-space overlap thinning (HAL-1237): only hides a vessel
+      // icon when its screen position actually overlaps a higher-priority
+      // vessel, eliminating the old 140 km cube-sphere cliff while keeping
+      // dense ports and straits crisp at orbital height.
+      const heightM = pose?.height ?? NaN;
+      if (Number.isFinite(heightM)) {
+        vesselState._thinHigh = vesselState._thinHigh
+          ? heightM > VESSEL_SMALL_TYPES_BACK_M
+          : heightM >= VESSEL_SMALL_TYPES_FROM_M;
+      }
+      const canvas = state.viewer ? canvasOf(state.viewer) : null;
+      const viewW = Number(canvas?.clientWidth) || 0;
+      const viewH = Number(canvas?.clientHeight) || 0;
+      const thinner = vesselState._thinner;
+      const thinActive =
+        heightM >= VESSEL_THIN_ALL_BELOW_M &&
+        Boolean(query && pose?.position && viewW > 0 && viewH > 0);
+      if (thinActive) {
+        thinner.begin(total);
+        thinner.keepMask.fill(1, 0, total);
+        ensureThinBuffers(total);
+        thinMovedMask.fill(0, 0, total);
+        const cats = vesselState.categories;
+        // Only lift high-altitude small-craft/moored suppression when the
+        // operator narrowed out all primary shipping categories.
+        const primaryCategoriesShown =
+          !cats ||
+          cats.tankers !== false ||
+          cats.cargo !== false ||
+          cats.passenger !== false;
+        const suppressSmallTypes =
+          vesselState._thinHigh && primaryCategoriesShown;
+        const spotlightOn =
+          hasLayerSpotlight('ais-live-vessels') || hasLayerSpotlight('vessels');
+        const focusVesselId =
+          focusTarget?.ownerLayer === 'ais-live-vessels' ||
+          focusTarget?.ownerLayer === 'vessels'
+            ? focusTarget.id
+            : null;
+        const hashCache = vesselState._thinningHashes;
+        const shrink = vesselHeightShrink(heightM);
+        const placementNowMs = services.placement
+          ? vesselState._aisRuntime.now()
+          : 0;
+        let projCount = 0;
+
+        for (let i = 0; i < total; i += 1) {
+          const record = all[i];
+          if (
+            !categoryShown(record) ||
+            !seenYet(record) ||
+            isAidCulled(record, lastAidsHidden)
+          ) {
+            continue;
+          }
+          const visual = getVisual(record);
+          let pos = visual.position;
+          let cullPos = visual.cullPosition;
+          // Hidden/thinned vessels are skipped by placement & clock passes:
+          // sample their current live placement into scratch buffers without
+          // GPU writes so departing vessels reappear cleanly once clear.
+          if (visual.thinned || !visual.visible) {
+            const placed =
+              worldMs !== null
+                ? vesselPositionAt(record, worldMs)
+                : services.placement
+                  ? (services.placement.place(record.id, placementNowMs) ??
+                    record)
+                  : record;
+            const liveLat = placed?.lat ?? record.latitude;
+            const liveLon = placed?.lon ?? record.longitude;
+            if (
+              Number.isFinite(liveLat) &&
+              Number.isFinite(liveLon) &&
+              (liveLat !== visual.drawnLat || liveLon !== visual.drawnLon)
+            ) {
+              const liveH = anchorHeightM(
+                liveLat,
+                liveLon,
+                VESSEL_LIFT_M,
+                record,
+              );
+              fromDegreesInto(liveLon, liveLat, liveH, _vesselThinPos);
+              liftedForHorizonInto(_vesselThinPos, _vesselThinCull);
+              pos = _vesselThinPos;
+              cullPos = _vesselThinCull;
+              thinMovedMask[i] = 1;
+              thinMovedLat[i] = liveLat;
+              thinMovedLon[i] = liveLon;
+            }
+          }
+          if (!pos || !isVisible(cullPos, occluder, record)) {
+            continue;
+          }
+          const p3 = projCount * 3;
+          thinSlots[projCount] = i;
+          thinWorldXyz[p3] = pos.x;
+          thinWorldXyz[p3 + 1] = pos.y;
+          thinWorldXyz[p3 + 2] = pos.z;
+          thinDistM[projCount] = distance(pose.position, pos);
+          projCount += 1;
+        }
+
+        if (projCount > 0) {
+          if (typeof query.projectMany === 'function') {
+            query.projectMany(
+              thinWorldXyz.subarray(0, projCount * 3),
+              thinScreenXy,
+            );
+          } else {
+            for (let k = 0; k < projCount; k += 1) {
+              const p3 = k * 3;
+              _vesselThinPos.x = thinWorldXyz[p3];
+              _vesselThinPos.y = thinWorldXyz[p3 + 1];
+              _vesselThinPos.z = thinWorldXyz[p3 + 2];
+              const s = query.project(_vesselThinPos);
+              thinScreenXy[k * 2] = s ? s.x : Number.NaN;
+              thinScreenXy[k * 2 + 1] = s ? s.y : Number.NaN;
+            }
+          }
+        }
+
+        for (let k = 0; k < projCount; k += 1) {
+          const sx = thinScreenXy[k * 2];
+          const sy = thinScreenXy[k * 2 + 1];
+          if (!(sx >= 0 && sx <= viewW && sy >= 0 && sy <= viewH)) continue;
+
+          const slot = thinSlots[k];
+          const record = all[slot];
+          const visual = getVisual(record);
+          const pinned =
+            record === state.selectedRecord ||
+            record.id === state.cockpitSubjectId ||
+            Boolean(visual.modelOwnsVisual) ||
+            (focusVesselId != null &&
+              (record.id === focusVesselId || record.mmsi === focusVesselId)) ||
+            (spotlightOn &&
+              (isSpotlightMatch('ais-live-vessels', record.id, record) ||
+                (record.mmsi &&
+                  isSpotlightMatch('ais-live-vessels', record.mmsi, record)) ||
+                isSpotlightMatch('vessels', record.id, record) ||
+                (record.mmsi &&
+                  isSpotlightMatch('vessels', record.mmsi, record))));
+          const fixed = isFixedMark(record);
+          const kind = fixed ? 'other' : vesselKind(record.type);
+          // Exempt naval/military vessels, primary shipping classes, and large
+          // hulls (>= 100 m) from moored small-craft hiding at orbital height.
+          const isLargeOrPrimary =
+            kind === 'military' ||
+            kind === 'tanker' ||
+            kind === 'cargo' ||
+            kind === 'passenger' ||
+            (Number.isFinite(record.length) && record.length >= 100);
+          const isMooredSmall =
+            !isLargeOrPrimary && record.speed !== null && record.speed <= 0.5;
+          const smallType =
+            suppressSmallTypes &&
+            (fixed ||
+              kind === 'pleasure' ||
+              kind === 'sailing' ||
+              kind === 'fishing' ||
+              kind === 'tug' ||
+              isMooredSmall);
+          const idKey = record.id || visual.iconId;
+          let hash = hashCache.get(idKey);
+          if (hash === undefined) {
+            hash = contactThinningHash(idKey);
+            hashCache.set(idKey, hash);
+          }
+          const rank = computeVesselThinningRank(record, kind, fixed);
+          const sizePx =
+            SHIP_ICON_PX *
+            shipScale(record) *
+            shrink *
+            iconNearFarScale(VESSEL_SCALE_BY_DISTANCE, thinDistM[k]);
+          thinner.add(
+            slot,
+            idKey,
+            sx,
+            sy,
+            sizePx,
+            rank,
+            hash,
+            pinned,
+            smallType,
+          );
+        }
+        thinner.solve(VESSEL_THIN_OVERLAP, _vesselThinOut);
+      }
+      const keepMask = thinner.keepMask;
+
+      for (let i = 0; i < total; i += 1) {
+        const record = all[i];
         const { category } = recordClass(record);
         categoryCounts.set(category, (categoryCounts.get(category) || 0) + 1);
         const visual = getVisual(record);
@@ -1866,8 +2146,18 @@ export function createRendering({
         }
         const wasVisible = visual.visible;
         const aidHidden = isAidCulled(record, lastAidsHidden);
+        const thinned = thinActive && keepMask[i] === 0;
+        const thinFlipped = Boolean(visual.thinned) !== thinned;
+        visual.thinned = thinned;
+        let movedOnReveal = false;
+        if (!thinned && thinActive && thinMovedMask[i] === 1) {
+          moveRecordVisual(record, visual, thinMovedLat[i], thinMovedLon[i]);
+          movedOnReveal = !segmentsOn();
+        }
         visual.visible =
-          !aidHidden && isVisible(visual.cullPosition, occluder, record);
+          !aidHidden &&
+          !thinned &&
+          isVisible(visual.cullPosition, occluder, record);
         // One that comes into view was not placed while hidden.
         if (visual.visible && wasVisible === false) cameIntoView = true;
         // One in view that the clock passes have not moved to the time yet
@@ -1879,10 +2169,18 @@ export function createRendering({
           catchUpVisual(record, catchUpAtMs)
         )
           visual.visible =
-            !aidHidden && isVisible(visual.cullPosition, occluder, record);
-        // A vessel the time drawn reaches (or leaves), or a buoy crossing the
-        // 45 km altitude ceiling, shows (or hides) its icon.
-        if (visual.seen !== seenYet(record) || visual.aidHidden !== aidHidden)
+            !aidHidden &&
+            !thinned &&
+            isVisible(visual.cullPosition, occluder, record);
+        // A vessel the time drawn reaches (or leaves), a buoy crossing the
+        // 45 km altitude ceiling, or a contact crossing an altitude-thinning
+        // tier shows (or hides) its icon.
+        if (
+          !movedOnReveal &&
+          (visual.seen !== seenYet(record) ||
+            visual.aidHidden !== aidHidden ||
+            thinFlipped)
+        )
           syncRecordIcon(record);
         if (visual.visible) labelCandidates.push(record);
       }

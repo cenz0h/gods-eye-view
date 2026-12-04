@@ -982,8 +982,13 @@ export function createQueries({
         if (
           !aircraftIncludedInNearby({
             isTracked,
+            // Altitude thinning hides far icons visually but never removes the
+            // contact from proximity queries (e.g. voice "frame overhead" or
+            // cockpit class targeting), matching live vessel `getNearby`.
             billboardShown:
-              icons.shown(icao24) && parts.icons._aboveHorizon(drawn, occluder),
+              icons.item(icao24)?.show !== false &&
+              !icons.unseen(icao24) &&
+              parts.icons._aboveHorizon(drawn, occluder),
             modelRendering: parts.rendering._modelOwnsVisual(icao24),
             includeHidden,
           })
@@ -1165,6 +1170,39 @@ export function createQueries({
         parts.enrichment._requestRouteEnrichment(
           String(icao24).trim().toLowerCase(),
         );
+    },
+
+    /**
+     * Ask for an aircraft's photo, as tracking does: once per aircraft, the
+     * answer kept for its card (`getAircraftPhoto`). A military aircraft or a
+     * converted TR-3B is never looked up.
+     * @param {string} icao24
+     */
+    requestPhoto(icao24) {
+      if (icao24)
+        parts.enrichment._requestPhotoEnrichment(
+          String(icao24).trim().toLowerCase(),
+        );
+    },
+
+    /**
+     * An aircraft's photo for its card, once its lookup found one, or null.
+     * @param {string} icao24
+     * @returns {?{src: string, width: ?number, height: ?number,
+     *   photographer: string, link: string}}
+     */
+    getAircraftPhoto(icao24) {
+      return parts.enrichment._aircraftPhoto(icao24);
+    },
+
+    /**
+     * Where an aircraft's photo lookup stands: 'pending', 'found' or
+     * 'missing'; null when it was never asked for or is never looked up.
+     * @param {string} icao24
+     * @returns {?string}
+     */
+    getAircraftPhotoStatus(icao24) {
+      return parts.enrichment._aircraftPhotoStatus(icao24);
     },
 
     /**
