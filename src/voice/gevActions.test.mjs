@@ -12683,6 +12683,68 @@ test('the Spotlight chip translates generated labels at render time and preserve
   assert.equal(badRegion.ok, false);
   assert.match(badRegion.error, /resolve_area/);
 
+  // Multi-value OR satellite filters (Vantor, Planet) and military typeCode arrays
+  // execute cleanly without ReferenceError, while numeric array filters fail closed.
+  const vantor = await runner('spotlight_entities', {
+    mode: 'spotlight',
+    layers: ['satellites'],
+    filters: [
+      {
+        field: 'name',
+        op: 'contains',
+        value: ['WORLDVIEW', 'LEGION', 'GEOEYE'],
+      },
+    ],
+    label: 'Vantor imaging satellites',
+  });
+  assert.equal(vantor.ok, true);
+  assert.equal(getSpotlightState().active, true);
+  assert.equal(
+    isSpotlightMatch('satellites', 's1', {
+      id: 's1',
+      name: 'WORLDVIEW LEGION 1',
+    }),
+    true,
+  );
+  assert.equal(
+    isSpotlightMatch('satellites', 's2', { id: 's2', name: 'GEOEYE-1' }),
+    true,
+  );
+  assert.equal(
+    isSpotlightMatch('satellites', 's3', { id: 's3', name: 'STARLINK-1234' }),
+    false,
+  );
+
+  const planet = await runner('spotlight_entities', {
+    mode: 'spotlight',
+    layers: ['satellites'],
+    filters: [
+      {
+        field: 'name',
+        op: 'contains',
+        value: ['FLOCK', 'DOVE', 'SKYSAT', 'PELICAN', 'TANAGER', 'PLANET'],
+      },
+    ],
+    label: 'Planet imaging satellites',
+  });
+  assert.equal(planet.ok, true);
+  assert.equal(
+    isSpotlightMatch('satellites', 'p1', { id: 'p1', name: 'SKYSAT-C12' }),
+    true,
+  );
+  assert.equal(
+    isSpotlightMatch('satellites', 'p2', { id: 'p2', name: 'FLOCK 4Y-10' }),
+    true,
+  );
+
+  const badNumericArray = await runner('spotlight_entities', {
+    mode: 'spotlight',
+    layers: ['earthquakes'],
+    filters: [{ field: 'magnitude', op: 'neq', value: ['5'] }],
+  });
+  assert.equal(badNumericArray.ok, false);
+  assert.match(badNumericArray.error, /does not accept array string values/);
+
   // Scoped (non-anywhere) analyst_query spotlights compile a live spatial
   // region into spec.region (so every matching contact highlights without
   // truncating to the top-N rows and history restoration preserves scope),
@@ -14173,4 +14235,35 @@ test('fly_to_location suppresses gev:place-pick when announcePlacePick is false'
   assert.equal(normal.ok, true);
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(picks.length, 1);
+});
+
+test('a target aircraft with no reported altitude reads as altitude unknown in its voice context', async () => {
+  globalThis.window = globalThis.window || {
+    clearTimeout,
+    setTimeout,
+    requestIdleCallback: null,
+  };
+  const { viewer, styleManager } = createVoiceNavigationHarness();
+  const found = {
+    icao24: 'abc123',
+    callsign: 'ABC123',
+    latitude: 30.3,
+    longitude: -97.7,
+    onGround: false,
+    altitudeM: null,
+  };
+  const runner = createActionRunner({
+    viewer,
+    styleManager,
+    dataManager: {
+      layers: new Map([['flights', { module: { findByQuery: () => found } }]]),
+      isEnabled: () => true,
+      getAll: () => [],
+    },
+  });
+  const ctx = await runner('get_entity_context', {
+    scope: 'target',
+    target: { layerId: 'flights', id: 'abc123', lat: 30.3, lon: -97.7 },
+  });
+  assert.equal(ctx.selected.properties.altitude, 'Alt unknown');
 });

@@ -310,11 +310,10 @@ test('a name several satellites share, a constellation or a category gives the o
 
 test('a satellite in a high orbit is never the first of a category to rise', async () => {
   const services = { satellites: grouped(), clock: CLOCK };
-  const telecom = await passOf(services, { category: 'telecom' });
-  assert.equal(telecom.data.searched, 2, 'the two Galileo, not the GEO one');
-  const geoOnly = { satellites: grouped(['galileo']), clock: CLOCK };
+  const nav = await passOf(services, { category: 'nav' });
+  assert.equal(nav.data.searched, 2, 'the two Galileo MEO satellites');
   await assert.rejects(
-    passOf(geoOnly, { category: 'telecom' }),
+    passOf(services, { category: 'telecom' }),
     /No satellite in the telecom category passes over a place/,
   );
   assert.equal(
@@ -335,7 +334,7 @@ test('a name not in the group asked for is looked for in the others; a failed gr
   assert.equal(source.calls[0], 'stations');
   assert.ok(source.calls.includes('resource'));
   const down = {
-    satellites: grouped(['resource', 'weather', 'planet', 'sar']),
+    satellites: grouped(['resource', 'weather', 'planet', 'sar', 'classified']),
     clock: CLOCK,
   };
   await assert.rejects(
@@ -495,4 +494,306 @@ test('satellite and launch sources read the proxies stale markers', async () => 
   });
   const { getLaunches } = launches;
   assert.deepEqual(await getLaunches(), []);
+});
+
+const passesOf = (services, args) =>
+  composeCatalog({ tools: coreTools, services }).call('satellite_passes', {
+    location: { lat: 40.7, lon: -74 },
+    ...args,
+  });
+
+test('satellite passes lists each imaging satellite once each side: its next pass coming up, its last one recent', async () => {
+  const services = { satellites: grouped(), clock: CLOCK };
+  const { data, summary } = await passesOf(services, {});
+  assert.equal(
+    data.searched,
+    3,
+    'the three imaging satellites, high orbits left out',
+  );
+  const now = CLOCK.now();
+  const rises = data.upcoming.rows.map((row) => Date.parse(row.rise));
+  assert.deepEqual(
+    rises,
+    [...rises].sort((a, b) => a - b),
+    'soonest first',
+  );
+  const sets = data.recent.rows.map((row) => Date.parse(row.set));
+  assert.deepEqual(
+    sets,
+    [...sets].sort((a, b) => b - a),
+    'latest first',
+  );
+  for (const row of data.upcoming.rows) assert.ok(Date.parse(row.set) >= now);
+  for (const row of data.recent.rows) assert.ok(Date.parse(row.set) < now);
+  assert.equal(
+    new Set(data.upcoming.rows.map((row) => row.norad)).size,
+    data.upcoming.rows.length,
+    'one row per satellite',
+  );
+  const [row] = data.upcoming.rows;
+  assert.equal(row.category, 'imaging');
+  assert.ok(row.passes >= 1);
+  assert.ok(row.max_elevation_deg >= 10);
+  assert.match(row.rise_direction, /^[NESW]{1,3}$/);
+  assert.ok(
+    row.track.length > 10 &&
+      row.track.every(
+        ([lon, lat]) => Number.isFinite(lon) && Math.abs(lat) <= 90,
+      ),
+  );
+  assert.match(summary, /of 3 satellites in the imaging category can image/);
+  for (const each of [...data.upcoming.rows, ...data.recent.rows]) {
+    assert.ok(['swath', 'reach'].includes(each.coverage), each.coverage);
+    assert.ok(each.sun_elevation_deg >= 5, 'optical passes in daylight only');
+    assert.match(each.sensor, /Sentinel-2|Landsat/);
+    assert.match(each.constellation, /^(Sentinel-2|Landsat)$/);
+    assert.ok(Number.isFinite(each.off_nadir_deg));
+    assert.ok(Date.parse(each.rise) <= Date.parse(each.closest));
+    assert.ok(Date.parse(each.closest) <= Date.parse(each.set) + 1000);
+  }
+  assert.equal(Date.parse(data.window.now), now);
+  assert.equal(data.edge_only, 0, 'push-broom sensors have no edge');
+});
+
+test('satellite passes keeps to the window, the name and the row limit asked for', async () => {
+  const services = { satellites: grouped(), clock: CLOCK };
+  const sentinels = await passesOf(services, {
+    satellite: 'Sentinel-2',
+    category: 'imaging',
+  });
+  assert.equal(sentinels.data.searched, 2);
+  const ahead = await passesOf(services, { hours_back: 0, hours_ahead: 6 });
+  assert.equal(ahead.data.recent.total, 0);
+  const limit = Date.parse(ahead.data.window.to);
+  for (const row of ahead.data.upcoming.rows)
+    assert.ok(Date.parse(row.rise) <= limit);
+  const one = await passesOf(services, { limit: 1 });
+  assert.equal(one.data.upcoming.rows.length, 1);
+  assert.ok(one.data.upcoming.total >= 1);
+  await assert.rejects(
+    passesOf(services, { satellite: 'No Such Bird', category: 'imaging' }),
+    /No satellite matching/,
+  );
+});
+
+test('satellite passes lists low-orbit satellites only: a high one stays up for hours, so it has no passes', async () => {
+  const high = elementSet('ARKTIKA-M 1', 41105, { motion: 2.006 });
+  const services = {
+    satellites: {
+      async readGroup(group) {
+        return {
+          ok: true,
+          status: 200,
+          text: group === 'weather' ? high : (GROUPED[group] ?? ''),
+        };
+      },
+    },
+    clock: CLOCK,
+  };
+  const { data } = await passesOf(services, {});
+  assert.equal(data.searched, 3, 'the three low-orbit imaging satellites');
+  assert.ok(
+    ![...data.upcoming.rows, ...data.recent.rows].some(
+      (row) => row.norad === 41105,
+    ),
+  );
+  await assert.rejects(
+    passesOf(services, { satellite: 'Arktika-M 1' }),
+    /Arktika-M 1 is not in low Earth orbit/,
+  );
+});
+
+test('satellite passes: "all" adds dark passes and satellites with no sensor data; a shape’s size widens what counts', async () => {
+  const unknown = elementSet('NONAME-1', 99001, { anomaly: 50 });
+  const services = {
+    satellites: {
+      async readGroup(group) {
+        return {
+          ok: true,
+          status: 200,
+          text: group === 'planet' ? unknown : (GROUPED[group] ?? ''),
+        };
+      },
+    },
+    clock: CLOCK,
+  };
+  const imaging = await passesOf(services, { hours_back: 48, hours_ahead: 48 });
+  assert.equal(imaging.data.searched, 3);
+  assert.equal(imaging.data.without_sensor_data, 1);
+  const all = await passesOf(services, {
+    show: 'all',
+    hours_back: 48,
+    hours_ahead: 48,
+  });
+  assert.equal(all.data.searched, 4);
+  const rows = [...all.data.upcoming.rows, ...all.data.recent.rows];
+  const named = rows.filter((row) => row.satellite === 'NONAME-1');
+  assert.ok(
+    named.length > 0 &&
+      named.every(
+        (row) =>
+          row.coverage === 'overhead' &&
+          row.sensor === null &&
+          row.max_elevation_deg >= 10,
+      ),
+  );
+  assert.ok(
+    rows.some(
+      (row) => /-dark$/.test(row.coverage) || row.coverage === 'overhead',
+    ),
+    'dark or overhead-only passes show with all',
+  );
+  const wide = await passesOf(services, {
+    radius_km: 400,
+    hours_back: 48,
+    hours_ahead: 48,
+  });
+  const count = (result) =>
+    result.data.upcoming.total + result.data.recent.total;
+  assert.ok(count(wide) >= count(imaging));
+  for (const row of wide.data.upcoming.rows)
+    assert.equal(row.edge_km, Math.max(0, row.closest_km - 400), 'near edge');
+  const sum = (result) =>
+    Object.values(result.data.upcoming.coverage).reduce((a, b) => a + b, 0);
+  assert.equal(sum(wide), wide.data.upcoming.total);
+  // None of them with sensor data: listed by how high they rise, and said so.
+  const bare = await passesOf(services, { satellite: 'NONAME-1' });
+  assert.equal(bare.data.show, 'all');
+  assert.equal(bare.data.no_sensor_data, true);
+  assert.equal(bare.data.searched, 1);
+});
+
+test('a classified satellite from the amateur observers is found by name and in its own category', async () => {
+  // The ISS orbit under another name and number, served only by `classified`.
+  const usa = TLE.split('\n')
+    .slice(0, 3)
+    .join('\n')
+    .replace('ISS (ZARYA)', 'USA 224')
+    .replaceAll('25544', '37348');
+  const source = {
+    calls: [],
+    async readGroup(group) {
+      this.calls.push(group);
+      return group === 'classified'
+        ? { ok: true, status: 200, text: usa }
+        : { ok: true, status: 200, text: TLE };
+    },
+  };
+  const catalog = composeCatalog({
+    tools: coreTools,
+    services: { satellites: source, clock: CLOCK },
+  });
+  const byName = await catalog.call('next_satellite_pass', {
+    location: { lat: 0, lon: 0 },
+    satellite: 'USA 224',
+  });
+  assert.equal(byName.data.norad, 37348);
+  assert.ok(source.calls.includes('classified'));
+  source.calls.length = 0;
+  const byGroup = await catalog.call('next_satellite_pass', {
+    location: { lat: 0, lon: 0 },
+    satellite: 'USA 224',
+    group: 'classified',
+  });
+  assert.equal(byGroup.data.norad, 37348);
+  assert.ok(source.calls.includes('classified'));
+  source.calls.length = 0;
+  // Imaging no longer holds it: this catalog has no imaging satellite left.
+  await assert.rejects(
+    catalog.call('next_satellite_pass', {
+      location: { lat: 0, lon: 0 },
+      category: 'imaging',
+    }),
+    /No satellite in the imaging category/,
+  );
+  assert.ok(!source.calls.includes('classified'), 'imaging does not read it');
+  source.calls.length = 0;
+  const byCategory = await catalog.call('next_satellite_pass', {
+    location: { lat: 0, lon: 0 },
+    category: 'classified',
+  });
+  assert.ok(source.calls.includes('classified'));
+  assert.equal(byCategory.data.norad, 37348);
+
+  // One a CelesTrak group carries too is that group's, as on the globe.
+  const both = composeCatalog({
+    tools: coreTools,
+    services: {
+      satellites: {
+        async readGroup(group) {
+          return {
+            ok: true,
+            status: 200,
+            text: group === 'classified' || group === 'geo' ? usa : TLE,
+          };
+        },
+      },
+      clock: CLOCK,
+    },
+  });
+  await assert.rejects(
+    both.call('next_satellite_pass', {
+      location: { lat: 0, lon: 0 },
+      category: 'classified',
+    }),
+    /No satellite in the classified category/,
+  );
+
+  // Their rocket bodies are debris, not classified, in the category too.
+  const rocket = usa.replace('USA 224', 'USA 224 r');
+  const withRocket = composeCatalog({
+    tools: coreTools,
+    services: {
+      satellites: {
+        async readGroup(group) {
+          return {
+            ok: true,
+            status: 200,
+            text: group === 'classified' ? rocket : TLE,
+          };
+        },
+      },
+      clock: CLOCK,
+    },
+  });
+  await assert.rejects(
+    withRocket.call('next_satellite_pass', {
+      location: { lat: 0, lon: 0 },
+      category: 'classified',
+      satellite: 'USA 224',
+    }),
+    /No satellite matching "USA 224" is in the classified category/,
+  );
+
+  // A name in the category is looked up among the observers' alone.
+  await assert.rejects(
+    catalog.call('next_satellite_pass', {
+      location: { lat: 0, lon: 0 },
+      category: 'classified',
+      satellite: 'ISS',
+    }),
+    /No satellite matching "ISS" is in the classified category/,
+  );
+
+  // Their catalog down is an outage, not an empty sky.
+  const down = composeCatalog({
+    tools: coreTools,
+    services: {
+      satellites: {
+        async readGroup(group) {
+          return group === 'classified'
+            ? { ok: false, status: 502, text: '' }
+            : { ok: true, status: 200, text: TLE };
+        },
+      },
+      clock: CLOCK,
+    },
+  });
+  await assert.rejects(
+    down.call('next_satellite_pass', {
+      location: { lat: 0, lon: 0 },
+      category: 'classified',
+    }),
+    /classified satellite catalog is unavailable/,
+  );
 });

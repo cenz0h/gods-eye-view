@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CORE_WORKFLOWS } from './coreWorkflows.js';
 import {
+  cleanControlValue,
   createWorkflowRegistry,
+  defaultParams,
   defineWorkflow,
   scopeFits,
   workflowApplies,
@@ -57,6 +59,37 @@ test('a number default must be one the browser submits: in range and on the step
     assert.doesNotThrow(() => defineWorkflow({ ...def }), def.workflowId);
 });
 
+test('a control may show only while another control holds a value, and must name one that exists', () => {
+  const show = {
+    param: 'show',
+    kind: 'select',
+    options: [{ value: 'some' }, { value: 'all' }],
+  };
+  const withWhen = (when, controls = [show]) =>
+    defineWorkflow(
+      cctv({
+        controls: [...controls, { param: 'floor', kind: 'number', when }],
+      }),
+    );
+  assert.deepEqual(withWhen({ param: 'show', value: 'all' }).controls[1].when, {
+    param: 'show',
+    value: 'all',
+  });
+  assert.throws(
+    () => withWhen({ param: 'show', value: 'all' }, []),
+    /names no control show/,
+  );
+  assert.throws(
+    () => withWhen({ param: 'floor', value: 'all' }),
+    /when needs another control/,
+  );
+  assert.throws(
+    () => withWhen({ param: 'show' }),
+    /when needs another control/,
+  );
+  assert.throws(() => withWhen('show'), /when needs another control/);
+});
+
 test('a scope fits a workflow by kind, drawn geometry, and whether a moving item will do', () => {
   const still = defineWorkflow(
     cctv({
@@ -80,6 +113,31 @@ test('a scope fits a workflow by kind, drawn geometry, and whether a moving item
   assert.equal(scopeFits(still, { kind: 'scene' }), false);
   assert.equal(scopeFits(still, null), false);
   assert.equal(scopeFits(defineWorkflow(cctv()), ship), true);
+});
+
+test('a summary and an icon are kept when given as text, and left out otherwise', () => {
+  const def = defineWorkflow(
+    cctv({ summary: 'Cameras along a jam.', icon: 'videocam' }),
+  );
+  assert.equal(def.summary, 'Cameras along a jam.');
+  assert.equal(def.icon, 'videocam');
+  const bare = defineWorkflow(cctv());
+  assert.equal('summary' in bare, false);
+  assert.equal('icon' in bare, false);
+  assert.throws(() => defineWorkflow(cctv({ summary: 7 })), /summary/);
+  assert.throws(() => defineWorkflow(cctv({ icon: {} })), /icon/);
+  for (const core of CORE_WORKFLOWS) {
+    assert.equal(
+      typeof core.summary,
+      'string',
+      `${core.workflowId} says what it does`,
+    );
+    assert.equal(
+      typeof core.icon,
+      'string',
+      `${core.workflowId} has its row icon`,
+    );
+  }
 });
 
 test('a bad definition is refused, naming what is wrong', () => {
@@ -216,4 +274,74 @@ test('a workflow applies by scope, then by geometry and layers when it names the
     true,
     'no geometry or layers named: any',
   );
+});
+
+test('chips, segmented and slider controls pick among their options; a chips default is a list, copied', () => {
+  const options = [{ value: 'a' }, { value: 'b' }, { value: 'c' }];
+  const control = (extra) =>
+    defineWorkflow(cctv({ controls: [{ param: 'x', options, ...extra }] }))
+      .controls[0];
+  const initial = ['a', 'c'];
+  const chips = control({ kind: 'chips', default: initial });
+  initial.push('b');
+  assert.deepEqual(chips.default, ['a', 'c']);
+  assert.equal(Object.isFrozen(chips.default), true);
+  const def = defineWorkflow(
+    cctv({
+      controls: [{ param: 'x', kind: 'chips', options, default: ['a'] }],
+    }),
+  );
+  const params = defaultParams(def);
+  params.x.push('b');
+  assert.deepEqual(defaultParams(def).x, ['a'], 'each Setup gets its own list');
+
+  assert.throws(() => control({ kind: 'chips', default: 'a' }), /list/);
+  assert.throws(() => control({ kind: 'chips', default: ['z'] }), /list/);
+  assert.throws(
+    () => control({ kind: 'segmented', default: 'z' }),
+    /one of its options/,
+  );
+  assert.throws(
+    () => control({ kind: 'slider', default: 'z' }),
+    /one of its options/,
+  );
+  assert.throws(() => control({ kind: 'segmented', options: [] }), /options/);
+  assert.throws(
+    () => control({ kind: 'slider', options: [{ value: 'a' }] }),
+    /two or more/,
+  );
+  assert.doesNotThrow(() => control({ kind: 'slider', default: 'b' }));
+  // A switch or a slider shows an option, so it runs with that one.
+  assert.equal(control({ kind: 'slider' }).default, 'a');
+  assert.equal(control({ kind: 'segmented' }).default, 'a');
+  assert.equal(control({ kind: 'chips' }).default, undefined);
+  assert.deepEqual(
+    defaultParams(
+      defineWorkflow(
+        cctv({ controls: [{ param: 'x', kind: 'slider', options }] }),
+      ),
+    ),
+    { x: 'a' },
+  );
+});
+
+test('a run takes each control’s value cleaned: numbers in range, choices among the options', () => {
+  const options = [{ value: 'a' }, { value: 'b' }, { value: 'c' }];
+  const number = { kind: 'number', min: 1, max: 9, default: 5 };
+  assert.equal(cleanControlValue(number, 50), 9);
+  assert.equal(cleanControlValue(number, ''), 5);
+  assert.equal(cleanControlValue(number, 'x'), 5);
+  const chips = { kind: 'chips', options, default: ['a'] };
+  assert.deepEqual(cleanControlValue(chips, ['c', 'z', 'a']), ['a', 'c']);
+  assert.deepEqual(cleanControlValue(chips, 'a'), [], 'a list or nothing');
+  const slider = { kind: 'slider', options, default: 'b' };
+  assert.equal(cleanControlValue(slider, 'c'), 'c');
+  assert.equal(cleanControlValue(slider, 'z'), 'b');
+  const select = { kind: 'select', options, default: 'b' };
+  assert.equal(
+    cleanControlValue(select, 'z'),
+    'z',
+    'a select keeps what it holds',
+  );
+  assert.equal(cleanControlValue({ kind: 'text' }, ' x '), ' x ');
 });
