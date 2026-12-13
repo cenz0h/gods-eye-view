@@ -105,6 +105,7 @@ import {
   warpScenePixel,
 } from '../styles/sensorWarp.js';
 import { toLonLatH } from '../geo/ellipsoid.js';
+import { hypot2, Rect } from '../geo/vector.js';
 import { inputFor } from '../input/dispatcher.js';
 import {
   registerClickClaim,
@@ -582,7 +583,7 @@ function _recordAirScreen(sx, sy, r) {
   const rIdx = _airRectCount++;
   let rect = _airRectPool[rIdx];
   if (!rect) {
-    rect = { x: 0, y: 0, w: 0, h: 0 };
+    rect = new Rect();
     _airRectPool[rIdx] = rect;
   }
   rect.x = sx - r;
@@ -847,6 +848,12 @@ function _useOcclusionProbe(viewer) {
 const _surfaceSuppressedKeys = new Set();
 /** The paint's candidates, refilled by `_collectDetectableObjects`. */
 const _collected = [];
+/**
+ * The detection pass, counted: handed to every `getDetectableObjectById` and
+ * `getTrackedDetectableObject` a pass makes, so a layer reads the camera once
+ * per pass rather than once per object (the camera does not move within one).
+ */
+let _detectionPass = 0;
 let _collectedAllGlyphs = false;
 // Rows are contiguous by layer. Keep one end index per nonempty layer so
 // non-solve paints can refresh visible handles without another catalog scan.
@@ -1715,11 +1722,11 @@ function _makeDetectionLayerEntry(mod, explicitId, record) {
     getDetectableObjects: (opts) => mod.getDetectableObjects(opts),
     getDetectableObjectById:
       typeof mod.getDetectableObjectById === 'function'
-        ? (id) => mod.getDetectableObjectById(id)
+        ? (id, pass) => mod.getDetectableObjectById(id, pass)
         : undefined,
     getTrackedDetectableObject:
       typeof mod.getTrackedDetectableObject === 'function'
-        ? () => mod.getTrackedDetectableObject()
+        ? (pass) => mod.getTrackedDetectableObject(pass)
         : undefined,
   };
 }
@@ -2620,6 +2627,7 @@ const _nonSolveSeenIds = new Set();
  * of scanning 4,000–50,000 rows on every 60 fps non-solve frame.
  */
 function _collectNonSolveDetectableObjects(renderIdentities) {
+  _detectionPass += 1;
   _collectedAllGlyphs = false;
   const label = MODE_LABELS[_mode];
   // Filled in place and cut to `count` on return: emptying it first
@@ -2643,7 +2651,7 @@ function _collectNonSolveDetectableObjects(renderIdentities) {
       if (_nonSolveSeenIds.size > 0) _nonSolveSeenIds.clear();
       try {
         if (typeof layer.getTrackedDetectableObject === 'function') {
-          const tracked = layer.getTrackedDetectableObject();
+          const tracked = layer.getTrackedDetectableObject(_detectionPass);
           if (tracked && tracked.sourceId != null) {
             tracked._layerId = layerId;
             _nonSolveSeenIds.add(tracked.sourceId);
@@ -2654,7 +2662,10 @@ function _collectNonSolveDetectableObjects(renderIdentities) {
         if (bySource) {
           for (const sourceId of bySource.keys()) {
             if (_nonSolveSeenIds.has(sourceId)) continue;
-            const item = layer.getDetectableObjectById(sourceId);
+            const item = layer.getDetectableObjectById(
+              sourceId,
+              _detectionPass,
+            );
             if (item) {
               item._layerId = layerId;
               _nonSolveSeenIds.add(sourceId);
@@ -2666,7 +2677,10 @@ function _collectNonSolveDetectableObjects(renderIdentities) {
         if (renderSet) {
           for (const sourceId of renderSet) {
             if (_nonSolveSeenIds.has(sourceId)) continue;
-            const item = layer.getDetectableObjectById(sourceId);
+            const item = layer.getDetectableObjectById(
+              sourceId,
+              _detectionPass,
+            );
             if (item) {
               item._layerId = layerId;
               _nonSolveSeenIds.add(sourceId);
@@ -3323,7 +3337,7 @@ function _projectMonitorMaskQuad(frame) {
       const y0 = _maskUnwarpedY[i];
       const x1 = _maskUnwarpedX[next];
       const y1 = _maskUnwarpedY[next];
-      const edgePx = Math.hypot(x1 - x0, y1 - y0);
+      const edgePx = hypot2(x1 - x0, y1 - y0);
       const steps = Math.max(1, Math.min(16, Math.ceil(edgePx / 32)));
       for (let s = 0; s < steps && outCount < 256; s++) {
         const t = s / steps;
@@ -3668,7 +3682,7 @@ function _updateCameraMotion(frame, now, altitude, width, height) {
     const r = Math.sqrt(
       _prevCamX * _prevCamX + _prevCamY * _prevCamY + _prevCamZ * _prevCamZ,
     );
-    const maxPanPx = Math.hypot(width, height) * 2;
+    const maxPanPx = hypot2(width, height) * 2;
     const minVisX = -width * 0.25;
     const maxVisX = width * 1.25;
     const minVisY = -height * 0.25;
@@ -3802,7 +3816,7 @@ function _updateCameraMotion(frame, now, altitude, width, height) {
             );
             if (periphPx > panPx) {
               panPx = periphPx;
-              if (Math.hypot(dx, dy) <= 0.5) {
+              if (hypot2(dx, dy) <= 0.5) {
                 dx = pdx;
                 dy = pdy;
               }
@@ -4954,6 +4968,7 @@ function _materializeCandidate(
  * text at every altitude, and ambient brackets above Regional.
  */
 function _drawOverlay(frame) {
+  _detectionPass += 1;
   _releaseBandMap(_ambientSurfaceBracketPaths);
   _releaseBandMap(_ambientBracketPaths);
   _releaseBandMap(_ambientOrbitalPaths);
@@ -6965,7 +6980,7 @@ function _drawOverlay(frame) {
           (_isTracked(obj) || nearViewport(obj.position, viewProjection))
         ) {
           try {
-            obj = layer.getDetectableObjectById(sourceId);
+            obj = layer.getDetectableObjectById(sourceId, _detectionPass);
           } catch {
             continue;
           }
