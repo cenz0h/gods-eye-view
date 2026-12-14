@@ -5,8 +5,10 @@
 // is for screen readers only. A count row under it has a trash icon, as Areas
 // does: tick boxes on the rows, Select all / Deselect all, then the trash icon
 // removes the ticked runs or Remove
-// all, each asked first. Each row reads the run's name and one line about it: a passes
-// run's next pass, a refused run's reason, else when it ran. A row opens
+// all, each asked first. Each row reads the run's name (LIVE beside it for
+// LIVE_MINUTES while it holds the map) and one line about it: "Area
+// modified, Run again" when its drawn area changed since, a passes run's
+// next pass, a refused run's reason, else when it ran. A row opens
 // the run and frames the camera as its workflow says. A run made on an area
 // names it as a link in the area's colour, which opens the area's page;
 // the search finds runs by name and, above them, the areas it matches.
@@ -21,6 +23,7 @@ import { areaGroups, runAreaId } from '../../areaList.js';
 import { DRAW_COLOR_CSS } from '../../../annotations/drawMarks.js';
 import { countdownText } from '../../contextTime.js';
 import { useNow } from '../../useNow.js';
+import { liveFresh } from '../../../workflows/runHead.js';
 import ContextListCard from '../../kit/ContextListCard.vue';
 import UiButton from '../../kit/UiButton.vue';
 import UiCheckbox from '../../kit/UiCheckbox.vue';
@@ -50,7 +53,23 @@ const toneText = computed(() => (active.value ? t('Running') : failedCount.value
 // A passes run's line counts down to its next pass, by the second.
 const hasPasses = computed(() => runs.value.some((run) => run.evidence.some((item) => item.window)));
 const now = useNow(1000, () => hasPasses.value && !selectedRunId.value);
+// LIVE goes LIVE_MINUTES after a run ran, so the rows check it now and then.
+const clock = useNow(15_000, () => runs.value.some((run) => run.liveOn));
+// Present only on a run whose drawn area changed since it ran.
+function modifiedAttr(run) {
+  return store.areaModified(run) ? 'true' : undefined;
+}
+// "Area modified, Run again" is a button of its own over the row's line, so
+// pressing it runs again rather than opening the run; not while removing.
+function againOnRow(run) {
+  return !removing.value && store.areaModified(run);
+}
+// A run of the same workflow still going holds Run again, as on the card.
+function busyWith(run) {
+  return runs.value.some((other) => other.workflowId === run.workflowId && (other.status === 'queued' || other.status === 'running'));
+}
 function lineOf(run) {
+  if (store.areaModified(run)) return t('Area modified, Run again');
   if (run.status === 'failed') return runText(runStatusText(run));
   const pass = run.status === 'succeeded' ? nextPassOf(run, now.value) : null;
   if (pass) {
@@ -187,18 +206,19 @@ const swatch = (color) => DRAW_COLOR_CSS[color] ?? color ?? undefined;
       </div>
     </template>
     <template #row="{ item, select }">
-      <div class="workflow-runs__row">
+      <div class="workflow-runs__row" :class="{ 'workflow-runs__row--modified': againOnRow(item) }">
         <UiCheckbox v-if="removing" class="workflow-runs__tick" :model-value="ticked.has(item.runId)" :input-attrs="{ 'data-run-tick': item.runId, 'aria-label': t('Select {name}', { name: runName(item) }) }" @update:model-value="(on) => setTick(item.runId, on)" />
         <UiButton class="workflow-runs__open" data-run-open data-list-primary @click="removing ? setTick(item.runId, !ticked.has(item.runId)) : select()">
           <UiIcon v-if="!removing" class="workflow-runs__status" :name="statusIcon(item.status)" :size="16" />
           <span class="workflow-runs__text">
             <span class="workflow-runs__name">
               <span class="nearby-lists__name" :title="runText(runStatusText(item))">{{ runName(item) }}</span>
-              <span v-if="item.liveOn" class="workflow-runs__live" data-run-live>{{ t('Live') }}</span>
+              <span v-if="liveFresh(item, clock)" class="workflow-runs__live" data-run-live>{{ t('Live') }}</span>
             </span>
-            <span class="nearby-lists__meta workflow-runs__line" data-run-line :data-status="item.status">{{ lineOf(item) }}</span>
+            <span class="nearby-lists__meta workflow-runs__line" data-run-line :data-modified="modifiedAttr(item)" :data-status="item.status">{{ lineOf(item) }}</span>
           </span>
         </UiButton>
+        <UiButton v-if="againOnRow(item)" class="workflow-runs__again" data-run-action="again-area" :disabled="busyWith(item)" @click="store.runAgain(item.runId)">{{ t('Area modified, Run again') }}</UiButton>
         <UiButton v-if="areaOf(item)" class="run-place-link" :style="{ '--area-color': swatch(areaOf(item).color) }" :title="t('Open {name}', { name: areaOf(item).name })" @click="areas.openArea(areaOf(item).id)">{{ areaOf(item).name }}</UiButton>
       </div>
     </template>
