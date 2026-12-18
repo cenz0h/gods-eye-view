@@ -11,6 +11,15 @@ for heavy/slow `local-firms` and `cctv`), a 1.5 s live/replay settle, pure
 viewport coverage checks (plus a one-shot `cctv.hasCamerasNear` probe), and
 measured session heap budgets (300 MB / max 10 automatic layers on desktop;
 130 MB / max 6 excluding Cameras on constrained devices).
+On a constrained device a layer Smart Layers retires stops counting toward
+the budget once its module confirms it holds no data: `releaseMemory` frees
+it (Street Traffic, Fire Perimeters, FIRMS Active Fires, Earthquakes,
+Transit, Rail, Live AIS Vessels), or `releasesMemoryOnDisable` says `disable`
+already did (Rain radar, Lightning density, Cyclone advisories; Satellite
+clouds declares it too, though Smart Layers never retires it). Satellites, Flights and Military Flights confirm
+neither and stay charged. Street Traffic's `releaseMemory` also empties the
+whole shared OpenFreeMap decoded-tile cache, here and whenever the layer has
+been off for 2 minutes on any device (`OFF_RELEASE_MS`).
 Rain radar and Lightning density fade with camera height only where Smart
 Layers merely keeps them (`radarAltitudeOpacityFactor`,
 `lightningAltitudeOpacityFactor` in `src/layers/weather/index.js`, set from
@@ -50,16 +59,19 @@ Below 12 a second a layer asks for one frame at a time on a timer; from there
 it holds the loop and says it updates 15, 20, 30 or 60 times a second
 (`holdContinuousRender(owner, { updateFps })`), or holds with no rate (every
 frame) when it needs more than the highest of those under the Frame rate.
-Street Traffic's Low and Balanced quality tiers keep it at 15 and 20; live
-vessels are placed at most once a frame, and Wind's particles (drawn without
-the GPU) are painted every frame. No hold lowers the map's frame rate: held
+Street Traffic's Low and Balanced quality tiers keep it at 15 and 20. A pass
+that runs on a wall-clock wait rather than on update frames runs at most
+`PACE_WORK_MAX_HZ` (30) times a second, whatever the Frame rate: live vessels
+are placed that often, and the frames between draw them where they were.
+Wind's particles (drawn without the GPU) are painted at most 30 times a
+second too, and on each frame the camera moves, so they stay on the globe. No hold lowers the map's frame rate: held
 or not, the loop draws at the Display panel's Frame rate (60 by default, the display's own rate when
 unlimited). Each owner that holds with a rate has its own update frames at
 that rate (`isUpdateFrame(owner)`), and does its own work on them only;
 another owner's hold, rated or not, never changes them: flights and military
 flights (the fleet pass, the tracked model, the tracked icon and trail head),
-satellites and Street Traffic. Vessels (while their focus emphasis
-changes), rail, transit, Local ADS-B, rocket launches and the flowing dashes
+satellites, Street Traffic and vessels (20 a second while their focus
+emphasis changes). Rail, transit, Local ADS-B, rocket launches and the flowing dashes
 of routes and Directions hold with no rate: every frame. Marks moved on the GPU move on their owner's update frames too: a draw
 set's motion clock may give its own time (`at`), and those owners give the
 render governor's `updateFrameTime(owner)` (a line set's flowing dashes,
@@ -662,13 +674,16 @@ Cesium's colour-to-alpha (max channel distance 0.02): measured fills are
 swisstopo white, IGN's flat ocean blue (#0a3b59) and GSI's ocean grey
 (#343434). Without both, a white fill covers the whole globe. A 4xx tile
 answer counts as "no imagery here", never as a tile error. IGN's overseas
-departments are outside its single bbox and are not shown. The aerial set holds 60
+departments are outside its single bbox and are not shown. The aerial set holds 62
 entries: 57 imported from the Open Imagery Register (national programmes in
 Belgium (Wallonia), Germany, Estonia, Spain, Poland, Portugal, Australia's
 NSW, and 49 US services: NAIP plus state, county and city programmes) plus
-IGN, GSI and SWISSIMAGE, each with an `imagery`
+IGN, GSI, SWISSIMAGE and GUGiK's high-resolution Polish orthophoto
+(`pl-ortofotomapa-hd`, transparent PNG tiles that show the underlying
+`pl-ortofotomapa` through gaps in HD coverage when the standard layer is enabled first), each with an `imagery`
 block (type, published resolution, true ortho, years flown, refresh) that
-Browse shows as a spec list. Tiles take `xyz` (with `{reverseY}` for TMS) or
+Browse shows as a spec list, and LGB's Brandenburg and Berlin DOP20, whose
+block gives type, resolution and true ortho only. Tiles take `xyz` (with `{reverseY}` for TMS) or
 `bbox` templates (`{bbox-epsg-3857}`: WMS GetMap and ArcGIS export, filled
 by Cesium in the browser and by the proxy from z/x/y). Sub-national entries
 draw a `bbox` rectangle outline without fetching the country borders. 35
@@ -690,6 +705,28 @@ existing host-layer source pack (today the opt-in CCTV packs): it is
 informational in Browse, names the host's own switch (`CCTV_NYC_ENABLED=1` and
 so on) and offers no Add. The `provider` kind from the RFC is refused by the
 validator until it ships.
+
+A `grid` dataset (`source.format: grid`) is a field of values on a regular
+lattice, JSON `[lon, lat, value]` records (the body, or the list at
+`source.records`), drawn as one image rather than as features: `formats.js`
+reads it and `gridRaster.js` paints it. Longitudes on 0–359 wrap to ±180, and
+a lattice once round the world (or a regional one across ±180) joins with no
+seam. The cell size is `source.cellDegrees` or the most common gap on each
+axis. Records that are not lattice cells are skipped and counted; a grid over
+`source.maxCells` (default 262,144), too sparse for its box or off one lattice
+is refused rather than cut. Values at or above `display.threshold` take
+`display.ramp`'s colour and opacity (2–16 stops, sampled bilinearly, at most
+eight pixels a cell side and 4,096 a side); the rest stay transparent, and
+every cell at or above the threshold shows. The image is one `single-image`
+drape at zOrder 0.9 (above Active Fires' heat and the air-quality field, under
+wind, clouds, radar, lightning and aerial photos), repainted on each refresh;
+a failed refresh keeps the last image, a map stack switch moves it, and
+nothing downloads while there is no surface to drape on. The row counts the
+cells at or above the threshold ("270 cells") or reads "No values high enough
+to show", and lists the labelled ramp stops as its legend. A proxied grid is
+sent as one dense grid that the page checks against its own manifest.
+`library:probe` reports a grid's cells, those at or above the threshold and
+the records skipped, and fails a grid with nothing to draw.
 
 Entries register their layer only when a viewer adds them, after the core
 catalog is sealed: `LayerLifecycle.registerLibraryLayer` accepts only ids in
@@ -763,7 +800,7 @@ offers ZOOM, which closes the dialog and flies to it. Above the intro, four
 stat tiles summarise the library: Datasets (every entry, broken down by kind),
 Themes (how many distinct themes the entries cover), Added (and how many are on
 the map), and Map features (features loaded by dataset layers that are on;
-tiles have no count).
+tiles and grids, drapes, have no feature count).
 They refresh with the dialog and once a second while it is open, so counts
 land as datasets finish loading. The line beside **REMOVE ALL** answers the
 filter ("Showing 2 of 8"). **REMOVE ALL** removes every added entry; its first
@@ -804,6 +841,43 @@ EPA Superfund sites and Toxics Release Inventory facilities (view-bounded); and
 tile overlays for Macrostrat geology, GBIF biodiversity density, USGS
 topographic and hydrography maps, IGN (France) aerial photos, BKG
 TopPlusOpen, GSI Japan map and photos and JRC surface water occurrence.
+NOAA SWPC's OVATION aurora forecast (JSON, browser-direct) is the first
+`grid` entry: the chance of visible aurora overhead on a 1° grid, clear
+under 5% (OVATION's equator row carries stray values up to about 4%).
+For Germany: PEGELONLINE waterway gauges (JSON records; the card shows
+value and unit, since some gauges report metres above datum instead of cm;
+coloured by the level's state against mean low and mean high water, with
+out-of-date values in their own colour; gauges the service lists without
+coordinates are not drawn), DWD weather warnings (WFS GeoJSON, running and
+announced, coloured by CAP severity in the fixed status palette as NWS
+severity is, so advance notices, heat and UV warnings do not get the DWD's own
+styles, and two warnings on one area blend their fills; an empty answer in
+calm weather is healthy, though `library:probe` reads it as a failure), the DWD radar
+composite and NowCastMIX lightning density (WMS), the BfS gamma dose rate
+network (WFS GeoJSON; the BfS catalogue licenses its ODL open-data products
+under dl-de/by-2-0) and LGB's Brandenburg and Berlin DOP20 aerial photos, plus the 22 Hamburg
+traffic-camera positions the city publishes as open data (locations and the
+junction watched only, no image). For
+European seas: EMODnet Human Activities' offshore wind farms, as areas and as
+points (two entries, mostly different farms), its oil and gas installations (a
+`cql_filter` leaves the set's buoy categories out) and its 2023 vessel density
+(WMS with a fixed `time`; the provider flags 2024 as thinner), and Fintraffic's
+Digitraffic AIS positions for the northern Baltic (GeoJSON, each vessel's last
+position within a day; the API answers only clients that accept gzip, as
+browsers and Node's `fetch` do; a manifest cannot send the `Digitraffic-User`
+header the core Digitraffic feeds send, so these requests count against the
+per-IP limit for unidentified clients). Worldwide: GEBCO 2026 shaded relief (WMS, the
+grid's versioned endpoint, so the citation stays true) and two NASA GIBS
+drapes that ask for the `default` time in the tile path, IMERG half-hourly
+precipitation and MUR sea surface temperature, with legends from GIBS's colour
+maps. None of the dataset entries sets a rank. As for every library dataset, a
+zoomed-out view draws only part of a large set (80, 200 or 420 features by
+camera height) while the row counts all of them, so the warning areas of a
+stormy day are not all drawn in a Germany-wide view. Library tile layers do not reload on a
+timer: the radar, lightning and precipitation drapes show the time step
+current when each tile was fetched, with no time shown, so a session left
+open keeps what it loaded and can mix time steps until the layer is switched
+off and on.
 `npm run library:check` validates manifests,
 the ledger (append-only with `--base-ref`, run in CI on pull requests) and the
 generated DATA_SOURCES.md section; `npm run library:probe` hits every upstream
@@ -1927,7 +2001,10 @@ Inclination appears in a figure tile when known.
 More details lists the orbit class under Orbit. The globe, model and cockpit view are drawn by the renderer through its `cardPreviews`
 application hook (`src/render/cesium/cardPreviews.js`), each in a small scene
 of its own that frees its graphics context as it closes; the model comes from
-the fleet set loaded at startup, so opening a card fetches no model.
+the fleet set loaded at startup, so opening a card fetches no model. A
+route globe that has flown in, and a still model under reduced motion with no
+glTF animation, stop drawing once nothing on them is loading or changing, and
+draw again when the craft moves, the route changes or the tile is resized.
 
 The selected item's Nearby control draws a dashed amber ring at the same
 radius as its rows (`setRadiusRing` in `src/ui/entityContextBridge.js`). The
@@ -3084,16 +3161,44 @@ viewsheds, save-gated direct-manipulation calibration, `viewshed`/`adjust` voice
 actions, shared-floor E/N drag grounding, and bounded snapshot requests.
 Citywide static-plane LOD/pacing is not in runtime.
 
-The CCTV projection loop asks for no frames. The monitor plane's draw set
-(`src/render/cesium/drawQuads.js`) asks for the frames that bind a new still,
-and a shown, playing video quad for each next frame, waking on the video's
-play, playing, canplay, loadeddata and seeked. While the active camera's
-video plays on a shown plane, the loop also holds continuous rendering
-(`cctv-projection`), so the scene draws at the Display frame rate even when
-another holder asks for less; the hold goes when the video pauses, stalls,
-hides or the loop stops. A camera showing a still draws nothing between new
-images; until its first still arrives, its placeholder reaches the plane
-about once a second.
+The CCTV projection loop asks for no frames, and runs only for a focus fade.
+The active camera's still is served without it, on an animation frame, as
+the loop's tick served it (`serviceStill` in
+`src/layers/cctv/projection.js`): what can change it asks for one frame,
+however many ask (its camera picked, its plane shown, its stills starting,
+its image landing or failing, the same bytes answered again, a timer at its
+next refresh, texture swap or placeholder repaint from `nextStillWorkAt` in
+`src/layers/cctv/frames.js`, and the page shown again), and that frame
+starts the refresh, draws and swaps for the camera active then. So a still
+decoded before that frame is on its swap, and one decoded for a camera no
+longer active is not drawn. Each drawn frame also serves it while a refresh
+held back off screen or above the prefetch ceiling waits. While the loop
+runs for a focus fade, its tick serves the still on each frame instead (one
+still presentation a frame, none while the page is hidden), and the tick
+that ends the loop serves it on its own frame. A hidden page asks for no
+frame and draws and swaps nothing: a still that lands meanwhile
+reaches the plane on the first frame after the page shows, and the swap
+cooldown runs from there. The layer reads the eye's height through the
+camera port's `eyeHeight` (no pose copied), once in each still service
+pass, whether or not a gate then needs it. A still also draws while a
+recorded stream waits for its video. A frame request that a newer request
+or a teardown replaced changes nothing. The monitor plane's draw set
+(`src/render/cesium/drawQuads.js`) asks for the frames that bind a new
+still, and a shown, playing video quad for each next frame, waking on the
+video's play, playing, canplay, loadeddata and seeked; it walks only its
+shown quads each frame. While the active camera's video plays on a shown
+plane, the layer also holds continuous rendering (`cctv-projection`), so the
+scene draws at the Display frame rate even when another holder asks for
+less; the hold follows the video's own events, its plane, its stream and
+other owners' holds, and goes when the video pauses, stalls or hides. A
+camera showing a still draws nothing between new images; until its first
+still arrives, its placeholder reaches the plane about once a second. The
+coverage cohort (the active camera and its nearest neighbours) is ranked in
+one bounded pass and kept until the active camera, the catalog or a camera's
+position changes. ADJUST holds continuous rendering only while a gizmo handle
+is dragged: the drag ends on its release whatever modifier keys are held, and
+when the browser cancels the pointer, the canvas loses its capture or the
+window loses focus.
 
 ## Traffic and bike share
 
@@ -10763,7 +10868,7 @@ request viewbox and continues searching without that geographic preference.
 
 ### News
 
-- **What it shows.** Events ▸ **News**: the last 24 hours only, or the fewer hours a server names. Zoomed out, one beacon per hotspot with its count for the window and its trend, and a breathing beacon per developing situation (still under reduced motion). Below 2,500 km (7,500 km with a hotspot chosen), the hotspot outlines with disputed areas dotted and named, and every placed report as a ground-clamped marker: fill is severity (0 grey no physical event, 1 yellow minor, 2 orange significant, 3 red major), the icon is the category, the rim is attestation (solid confirmed, dashed claim, thin single), size grows with sources and the marker fades over the day. Colour never marks a side. Up to ten picture cards (physical events with two or more sources, major or pressing) stand over their markers without overlapping. An app built on Core may draw the picture cards itself: `createApplicationCatalog({ newsOptions: { pictureCards } })` calls `pictureCards(cards, { selectedId })` on each redraw with one card per event on the map that has a picture, single source or not, at every height (zoomed out, where a hotspot stands as one beacon, its reports' pictures still come), most severe then newest first (`{ id, title, lat, lon, publishedAt, severity, color, image, video, credit }`, at the marker), and the selected report's id or null (its own card still stands at its marker); with no cards when the layer turns off; the layer then paints none of its own, and a click on one is `setParams({ reportId, focus: true })`. A selected report's card reads "Source: host ↗" and opens the article.
+- **What it shows.** Events ▸ **News**: the last 24 hours only, or the fewer hours a server names. Zoomed out, one beacon per hotspot with its count for the window and its trend, and a breathing beacon per developing situation (still under reduced motion). Below 2,500 km (7,500 km with a hotspot chosen), the hotspot outlines with disputed areas dotted and named, and every placed report as a marker: fill is severity (0 grey no physical event, 1 yellow minor, 2 orange significant, 3 red major), the icon is the category, the rim is attestation (solid confirmed, dashed claim, thin single), size grows with sources and the marker fades over the day. A marker stands at the ground floor's height for its place, read from the ground-floor cache (the layer reads nothing from the drawn scene itself), and draws over everything, 3D buildings included. Close up in a city it stands at about street level: the floor is the terrain's, or with the photorealistic tiles a surface height the app sampled near it, which may be a low roof (up to 80 m over the terrain). A marker whose floor is not read yet stays off the map, with its picture card, until it is, never at sea level. A host that builds the layer without a ground floor (`createNewsLayer({ groundFloor })`) gets markers clamped to the drawn ground. Colour never marks a side. Up to ten picture cards (physical events with two or more sources, major or pressing) stand over their markers without overlapping. An app built on Core may draw the picture cards itself: `createApplicationCatalog({ newsOptions: { pictureCards } })` calls `pictureCards(cards, { selectedId })` on each redraw with one card per event on the map that has a picture, single source or not, at every height (zoomed out, where a hotspot stands as one beacon, its reports' pictures still come), most severe then newest first (`{ id, title, lat, lon, height, publishedAt, severity, color, image, video, credit }`, at the marker: `height` is its floor in metres above the ellipsoid, 0 while that is not read when zoomed out (close up the card waits for it) or where the layer has no ground floor), and the selected report's id or null (its own card still stands at its marker); with no cards when the layer turns off; the layer then paints none of its own, and a click on one is `setParams({ reportId, focus: true })`. A selected report's card reads "Source: host ↗" and opens the article.
 - **Time.** The layer reads its time from the world clock (`worldClock.timeFor('news')`, passed as `now` in `src/app/constructCatalog.js`): report ages, the 24-hour window, "today", fading and the pressing and card rules all count from it. Core does not follow the clock for the layer, so this is the wall clock. A host whose news source can answer a past time may follow it for `news`; the layer then shows that time's news as it was then, with ages counted from the timeline.
 - **List.** News's list in Context (`src/ui/newsPanel.js`, `src/ui/news/`; a tab while the layer is on) has two sections and one folded **Filters** row under their chips that reads what is chosen ("Last 24 h · Significant and above · All categories") and opens to its selects: the time window (the server's 24 h, or 12, 6, 3 or 1 h; the hotspot counts are read for the chosen window), the severity floor (Conflicts only; significant and above by default) and the category. The News tab counts the reports currently shown on the map (`feed.mapCount`). In a local view, the News tile in Inspect shows the overlay's status or update age with the caption “On the map”. **Conflicts**: hotspot chips with counts, the chosen event, and a continuous feed, newest first. **Local**, while the camera is below 3,000 km: every report in the area at the view centre, newest first, named at the top ("News from …") and outlined on the globe, which then shows those reports instead of the hotspots' news; at sea, reports within 500 km. A disputed area of the bundled list (11, see `src/data/local_data/natural_earth/README.md`), or a territory Natural Earth gives no country code (Somaliland, Northern Cyprus and others), is named as itself and read from no country's outlets; elsewhere Natural Earth's default country lines apply. Each card shows the publisher's picture when the event has one (hotlinked, no referrer, publisher credited), the headline (a model's English headline marked as such), a mono meta line (severity marker, category, place, sources, age), who reported it, when it was published (UTC), attestation and media chips, and the service it came through ("via GDELT Project"). Open, a card plays the post's clip on request. A click flies the camera straight down from 150 km and selects the report.
 - **Notices.** A section whose key the server lacks says "{provider} key required" and names the variable; a refused key says "{provider} refused its key"; a spent daily allowance says "{provider} limit reached for today". The other section keeps working.
@@ -11583,7 +11688,15 @@ on it.
   slice of those tiles within 12 MiB and outlines within 8 MiB, charged at the
   slice's estimated object size. The charged budgets total 64 MiB;
   they are estimates, not a measured heap bound, and each consumer slice is a
-  copy (`structuredClone`) made once per cached tile. Other tile sources retain
+  copy (`structuredClone`) made once per cached tile. Whenever Street
+  Traffic's memory is released (`releaseMemory`): when Smart Layers retires
+  it on a constrained device, and after the layer has been off for 2 minutes
+  on any device (`OFF_RELEASE_MS`), the layer lets go of its slice and
+  empties the whole shared decoded cache, including tiles other readers
+  stored there. The other readers (installations, outlines, the card map and
+  the cockpit chart's water) keep their own cloned slices and fetch and
+  decode a released tile again only if they need it; no other reader's load
+  is aborted. Other tile sources retain
   the 64-tile/24 MiB defaults. Identical source-version/XYZ
   requests share one download/decode, with independent caller cancellation. Parsed road views have a separate 24 MiB/64-entry cap; incomplete
   views are not retained as complete snapshots. Buffer geometry is clipped and sub-12 m line slivers dropped; tile
