@@ -168,6 +168,7 @@ import { isPickedWorldPosition } from '../data/scenePick.js';
 import { unavailablePlaceSearch } from '../search/placeSearch.js';
 import { watchCameraOwner } from '../navigationPolicy.js';
 import { CALL_TURN_MS } from './realtimeProtocol.js';
+import { HIGHLIGHT_COLOR } from '../annotations/annotationPalette.js';
 import * as defaultAnnotationResolver from '../annotations/annotationResolver.js';
 import { normalizeRadioCountryInput } from '../data/radioCountry.js';
 import { TR3B_CLASS } from '../data/tr3bRegistry.js';
@@ -188,6 +189,7 @@ import {
 } from './flightFilterActions.js';
 import { useWorldTimeStore } from '../ui/stores/worldTime.js';
 import { osmQuery } from './osmActions.js';
+import { OSM_PLACES_LAYER_ID } from '../layers/osmPlaces/model.js';
 import { runWorkflowAction } from './workflowActions.js';
 import { DRAWN_WORDS } from '../workflows/placeScope.js';
 import { createOsmFeatureSource } from '../sources/osmFeatures.js';
@@ -3012,6 +3014,7 @@ export function createGevActionRunner({
           dataManager,
           getArea: (areaId) => voiceAreas.store.get(areaId),
           viewBox: () => cameraViewBox(viewer),
+          viewCenter: () => voiceAreas.viewCenter(),
           enableLayer: (enabled) =>
             runGevAction(
               'set_layer_visibility',
@@ -4441,6 +4444,15 @@ export function createGevActionRunner({
   // remain owned by voiceAreas for the page lifetime.
   let conversationAbort = new AbortController();
   let disposed = false;
+  const osmPlaces = () =>
+    dataManager?.layers?.get?.(OSM_PLACES_LAYER_ID)?.module || null;
+  /** The pins of the last numbered list carry the numbers "the second one" uses. */
+  const numberOsmPlaces = () =>
+    osmPlaces()?.setNumbered?.(
+      (deixis?.referents?.list?.() || []).map(({ id, layerId }) =>
+        layerId === OSM_PLACES_LAYER_ID ? id : null,
+      ),
+    );
   async function runVoiceAction(name, rawArgs = {}, callerOptions = {}) {
     if (disposed)
       return {
@@ -4552,6 +4564,10 @@ export function createGevActionRunner({
       const deictic = resolveDeicticArgs(name, input, {
         pointer: deixis?.pointer?.activeSnapshot?.() || null,
         referents: deixis?.referents || null,
+        place: (id) =>
+          osmPlaces()
+            ?.getAnalystRecords?.()
+            .find((record) => record.id === id) || null,
         imageFrame: deixis?.imageFrame?.() || null,
         cameraKey: deixis?.cameraKey?.() || null,
       });
@@ -4593,10 +4609,12 @@ export function createGevActionRunner({
       // cancelled turn or one finishing after the session ended must not
       // repopulate a cleared registry.
       const stillCurrent = runOptions.isCurrent();
-      if (stillCurrent)
+      if (stillCurrent) {
         deixis?.referents?.recordResult?.(name, out, {
           since: referentGeneration,
         });
+        numberOsmPlaces();
+      }
       if (stillCurrent && deictic.used?.source === 'pointer')
         deixis?.onPointerUsed?.();
       return out;
@@ -4620,6 +4638,7 @@ export function createGevActionRunner({
     serializedSiblingGroup = null;
     serializedSiblingTail = Promise.resolve();
     analystEngine?.reset();
+    numberOsmPlaces();
   };
   /** Voice was removed: nothing may run or write again. */
   runVoiceAction.dispose = () => {
@@ -4741,10 +4760,19 @@ function clampStr(value, max) {
   return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
 }
 
+/**
+ * Whether a mark points at one thing, so it takes the highlight green when no
+ * colour is asked for. Arrows, routes and bare labels stay neutral, and a
+ * district is a boundary, which keeps its own colour.
+ */
+const pointsAtThing = ({ type, entityKind }) =>
+  ['area', 'highlight', 'pin'].includes(type) && entityKind !== 'district';
+
 /** Bound the free-text + array sizes inside one annotation spec before it reaches the engine. */
 function sanitizeAnnotationSpec(spec) {
   if (!spec || typeof spec !== 'object') return spec;
   const out = { ...spec };
+  if (!out.color && pointsAtThing(out)) out.color = HIGHLIGHT_COLOR;
   if (typeof out.target === 'string')
     out.target = clampStr(out.target, MAX_TARGET_LEN);
   if (typeof out.toTarget === 'string')
@@ -4792,6 +4820,9 @@ async function annotateMap(annotations, args = {}, reportProgress = () => {}) {
     };
   }
   const requests = raw.map(sanitizeAnnotationSpec);
+  // One thing pointed at is the answer: its label is a speech bubble.
+  if (requests.length === 1 && requests[0]?.color === HIGHLIGHT_COLOR)
+    requests[0].bubble = true;
   const firstTarget = requests.find((spec) => spec?.target || spec?.label);
   reportProgress('resolve', firstTarget?.target || firstTarget?.label || '');
   const result = await annotations.annotate(requests, {

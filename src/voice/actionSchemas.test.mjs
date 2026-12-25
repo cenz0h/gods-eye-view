@@ -110,7 +110,9 @@ test('the complete Realtime tool payload pins the manifest-generated layer relea
     // run_workflow adds satellite, for a workflow whose Setup takes one,
     // then params, for any other input a workflow takes.
     // analyst_query's drawn scope names "my area" and the selected one.
-    '496a6045678b5b1d07127a8ddcb2c43a3b9167efe9b9d594ff4aa16a8b00fd61',
+    // osm_query adds conditions, near, farFrom, sortBy, sortDir and center;
+    // osm-places gains the facts they read as analyst fields.
+    '7b80ac623973976b6d914ca194c41be50324771345f11d1e26f97d562b07b48e',
   );
 });
 
